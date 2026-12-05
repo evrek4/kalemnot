@@ -24,7 +24,7 @@ import com.kalemnot.app.data.ToolType
  *  - Parmak, "parmakla çiz" açıksa çizer; kapalıysa kaydırır ve yakınlaştırır (avuç içi reddi).
  *  - İki parmak her zaman kaydırma / yakınlaştırma yapar.
  */
-suspend fun PointerInputScope.inkGestures(s: EditorState) {
+suspend fun PointerInputScope.inkGestures(s: EditorState, onSnipDone: () -> Unit) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         s.stopFling()
@@ -32,7 +32,9 @@ suspend fun PointerInputScope.inkGestures(s: EditorState) {
         val isPen = type == PointerType.Stylus || type == PointerType.Eraser
         if (isPen) s.onStylusDetected()
         val tool = if (type == PointerType.Eraser) ToolType.ERASER else s.tool
-        val wantsDraw = isPen || type == PointerType.Mouse || (type == PointerType.Touch && s.fingerDraws)
+        // Sesli not ve alan seçme araçları seçiliyken parmak da bu araçları kullanır.
+        val special = tool == ToolType.VOICE || tool == ToolType.SNIP
+        val wantsDraw = isPen || type == PointerType.Mouse || (type == PointerType.Touch && (s.fingerDraws || special))
         // Parmakla çizerken çizgi parmağın biraz yukarısında çıkar; böylece çizilen yer parmağın altında kalmaz.
         val dist = when (s.offsetDist) {
             0 -> 28.dp.toPx()
@@ -53,6 +55,10 @@ suspend fun PointerInputScope.inkGestures(s: EditorState) {
                     return@awaitEachGesture
                 }
                 2 -> return@awaitEachGesture
+                3 -> if (!wantsDraw) {
+                    // Parmak kaydırma modunda ve hareketsiz: uzun basma olabilir.
+                    if (longPressWait(s, down)) return@awaitEachGesture
+                }
             }
         }
 
@@ -64,13 +70,103 @@ suspend fun PointerInputScope.inkGestures(s: EditorState) {
             ToolType.PEN, ToolType.HIGHLIGHTER -> drawLoop(s, down, isPen, off)
             ToolType.ERASER -> eraseLoop(s, down, isPen, off)
             ToolType.TEXT -> textLoop(s, down, isPen)
+            ToolType.VOICE -> voiceLoop(s, down)
+            ToolType.SNIP -> snipLoop(s, down, isPen, onSnipDone)
         }
     }
 }
 
 /**
+ * Parmak hareketsiz duruyorsa uzun basmayı bekler. Uzun basılırsa noktadaki menüyü açar ve true döner.
+ * Parmak kayarsa kaydırmaya geçer (true), kalkarsa hiçbir şey yapmaz (true). İkinci parmak gelirse false.
+ */
+private suspend fun AwaitPointerEventScope.longPressWait(s: EditorState, down: PointerInputChange): Boolean {
+    val slop = viewConfiguration.touchSlop
+    // touchPrelude zaten ~220 ms bekledi; toplamda ~520 ms basılı kalırsa uzun basma sayılır.
+    // 0 zaman doldu, 1 kalktı, 2 kaydı, 3 çoklu parmak
+    val result: Int = withTimeoutOrNull(300L) {
+        var out = 1
+        while (true) {
+            val event = awaitPointerEvent()
+            if (event.changes.count { it.pressed } > 1) { out = 3; break }
+            val ch = event.changes.firstOrNull { it.id == down.id }
+            if (ch == null || !ch.pressed) { out = 1; break }
+            if ((ch.position - down.position).getDistance() > slop) { out = 2; break }
+        }
+        out
+    } ?: 0
+    when (result) {
+        0 -> {
+            val pt = s.pointAt(down.position)
+            if (pt != null) s.pointMenu = pt
+            // parmak kalkana kadar olayları yut
+            while (true) {
+                val event = awaitPointerEvent()
+                event.changes.forEach { it.consume() }
+                if (event.changes.none { it.pressed }) break
+            }
+            return true
+        }
+        1 -> return true
+        2 -> {
+            transformLoop(s, down)
+            return true
+        }
+        else -> return false
+    }
+}
+
+/** Sesli not aracı: dokunulan noktada "sesli not ekle" menüsünü açar; sürüklenirse sayfayı kaydırır. */
+private suspend fun AwaitPointerEventScope.voiceLoop(s: EditorState, down: PointerInputChange) {
+    var moved = false
+    down.consume()
+    while (true) {
+        val event = awaitPointerEvent()
+        val ch = event.changes.firstOrNull { it.id == down.id } ?: return
+        if (!ch.pressed) {
+            ch.consume()
+            if (!moved) s.pointAt(down.position)?.let { s.pointMenu = it }
+            return
+        }
+        if (!moved && (ch.position - down.position).getDistance() > viewConfiguration.touchSlop) moved = true
+        if (moved) s.panBy(ch.positionChange())
+        ch.consume()
+    }
+}
+
+/** Alan seçme: parmak/kalemle almak istenen yerin etrafı çizilir; bırakınca görüntü alınır. */
+private suspend fun AwaitPointerEventScope.snipLoop(
+    s: EditorState,
+    down: PointerInputChange,
+    isPen: Boolean,
+    onDone: () -> Unit,
+) {
+    s.lassoStart(down.position)
+    down.consume()
+    while (true) {
+        val event = awaitPointerEvent()
+        if (!isPen && event.changes.count { it.pressed } > 1) {
+            s.lassoCancel()
+            transformLoop(s, event.changes.first { it.pressed })
+            return
+        }
+        val ch = event.changes.firstOrNull { it.id == down.id } ?: break
+        event.changes.forEach { if (it.id != down.id) it.consume() }
+        if (ch.pressed) {
+            for (h in ch.historical) s.lassoAdd(h.position)
+            s.lassoAdd(ch.position)
+            ch.consume()
+        } else {
+            ch.consume()
+            break
+        }
+    }
+    onDone()
+}
+
+/**
  * Parmak değdikten sonra kısa süre bekler: 1 = kısa dokunuş (bırakıldı), 2 = parmak kayboldu,
- * 0 = dokunuş devam ediyor / hareket etti (normal işleme geç).
+ * 0 = hareket etti / ikinci parmak (normal işleme geç), 3 = hâlâ hareketsiz basılı (uzun basma olabilir).
  */
 private suspend fun AwaitPointerEventScope.touchPrelude(s: EditorState, down: PointerInputChange): Int {
     val slop = viewConfiguration.touchSlop
@@ -99,13 +195,13 @@ private suspend fun AwaitPointerEventScope.touchPrelude(s: EditorState, down: Po
         }
         out
     }
-    return r ?: 0
+    return r ?: 3
 }
 
 /** Kısa parmak dokunuşu: çift dokunuş kalem modunu açar/kapatır; tek dokunuş araca göre nokta/silme/metin yapar. */
 private fun handleTouchTap(s: EditorState, down: PointerInputChange, wantsDraw: Boolean, tool: ToolType, off: Offset) {
     val now = down.uptimeMillis
-    if (tool != ToolType.TEXT) {
+    if (tool != ToolType.TEXT && tool != ToolType.VOICE && tool != ToolType.SNIP) {
         if (s.lastTapUp > 0L && now - s.lastTapUp < 350L && (down.position - s.lastTapPos).getDistance() < 120f) {
             s.lastTapUp = 0L
             s.dropTapDot()
@@ -131,6 +227,8 @@ private fun handleTouchTap(s: EditorState, down: PointerInputChange, wantsDraw: 
             val hit = s.hitText(down.position)
             if (hit != null) s.requestEditText(hit) else s.requestNewText(down.position)
         }
+        ToolType.VOICE -> s.pointAt(down.position)?.let { s.pointMenu = it }
+        ToolType.SNIP -> Unit
     }
 }
 

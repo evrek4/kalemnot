@@ -35,6 +35,11 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("sizeIdx", 1)
         set(v) { sp.edit().putInt("sizeIdx", v).apply() }
 
+    /** Sayfa / PDF arka plan rengi (göz yormaması için). Beyaz = değişiklik yok. */
+    var paperColor: Int
+        get() = sp.getInt("paperColor", 0xFFFFFFFF.toInt())
+        set(v) { sp.edit().putInt("paperColor", v).apply() }
+
     var backupUri: String?
         get() = sp.getString("backupUri", null)
         set(v) { sp.edit().putString("backupUri", v).apply() }

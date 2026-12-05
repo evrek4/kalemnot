@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import com.kalemnot.app.data.AudioPlayer
 import com.kalemnot.app.data.AudioRecorder
 import com.kalemnot.app.data.Note
 import com.kalemnot.app.data.NoteRepository
@@ -52,6 +53,12 @@ class ChangeTextOp(val page: Page, val item: TextItem, val old: TextSnap, val ne
 class TextDlg(val page: Page, val item: TextItem?, val x: Float, val y: Float)
 
 class TextHit(val page: Page, val item: TextItem)
+
+/** Sayfa üzerinde dokunulan nokta: sesli not / ekran görüntüsü menüsü için. */
+class PagePoint(val page: Page, val x: Float, val y: Float, val screen: Offset)
+
+/** Alan seçerek alınmış ekran görüntüsü. */
+class Snip(val file: File, val bitmap: android.graphics.Bitmap)
 
 class EditorState(
     val note: Note,
@@ -98,7 +105,19 @@ class EditorState(
     var recMillis by mutableLongStateOf(0L)
     var recVersion by mutableIntStateOf(0)
 
-    val renderer = PageRenderer()
+    val renderer = PageRenderer().also { it.paperColor = prefs.paperColor }
+    var paperColor by mutableIntStateOf(prefs.paperColor)
+
+    // ---- Sesli not / ekran görüntüsü ----
+    /** Uzun basma veya "sesli not" aracıyla dokunulan noktadaki küçük menü. */
+    var pointMenu by mutableStateOf<PagePoint?>(null)
+    /** Şu an kaydedilen sesli notun bağlanacağı nokta (genel ders kaydında null). */
+    var voiceTarget by mutableStateOf<PagePoint?>(null)
+    val pinPlayer = AudioPlayer()
+    /** Alan seçerken çizilen çizgi (ekran koordinatı). */
+    var lasso by mutableStateOf<List<Offset>?>(null)
+    var snip by mutableStateOf<Snip?>(null)
+    private var toolBeforeSnip: ToolType? = null
     val bitmaps = PageBitmaps(repo, note.id, scope) { redraw++ }
 
     private var tops = FloatArray(0)
@@ -245,6 +264,40 @@ class EditorState(
             if (y >= tops[i] - tol && y <= tops[i] + note.pages[i].height + tol) return i
         }
         return -1
+    }
+
+    /** Ekrandaki bir noktayı sayfa noktasına çevirir; sayfa dışındaysa null. */
+    fun pointAt(pos: Offset): PagePoint? {
+        val d = toDoc(pos)
+        val i = pageAt(d.x, d.y)
+        if (i < 0) return null
+        val p = note.pages[i]
+        return PagePoint(p, d.x.coerceIn(0f, p.width), (d.y - tops[i]).coerceIn(0f, p.height), pos)
+    }
+
+    /** Sayfa içi noktanın ekrandaki yeri; sayfa bulunamazsa null. */
+    fun screenOf(pageId: String, x: Float, y: Float): Offset? {
+        val i = note.pages.indexOfFirst { it.id == pageId }
+        if (i < 0) return null
+        return Offset(x * scale + offX, (tops[i] + y) * scale + offY)
+    }
+
+    fun pageNumberOf(pageId: String?): Int {
+        if (pageId == null) return -1
+        val i = note.pages.indexOfFirst { it.id == pageId }
+        return if (i < 0) -1 else i + 1
+    }
+
+    fun goToPageId(pageId: String) {
+        val i = note.pages.indexOfFirst { it.id == pageId }
+        if (i >= 0) goToPage(i)
+    }
+
+    fun setPaper(c: Int) {
+        paperColor = c
+        prefs.paperColor = c
+        renderer.paperColor = c
+        redraw++
     }
 
     // =====================================================================
@@ -706,6 +759,7 @@ class EditorState(
     /** Editörü kapatır: kaydeder, küçük resmi günceller. Biten işi döndürür. */
     fun close(): Job {
         if (recording) stopRecording()
+        pinPlayer.stop()
         stopFling()
         saveJob?.cancel()
         val job = repo.snapshot(note)
@@ -745,8 +799,13 @@ class EditorState(
 
     fun recordingFile(r: Recording): File = File(repo.dir(note.id), r.file)
 
-    fun startRecording(ctx: Context) {
+    /** Sayfaya bağlı sesli notlar. */
+    fun voicePins(): List<Recording> = note.recordings.filter { it.pageId != null }
+
+    /** target null ise genel ders kaydı; doluysa o noktaya sesli not kaydı başlar. */
+    fun startRecording(ctx: Context, target: PagePoint? = null) {
         if (recording) return
+        pinPlayer.stop()
         val f = File(repo.dir(note.id), "rec_${repo.newId()}.m4a")
         f.parentFile?.mkdirs()
         val r = AudioRecorder(ctx.applicationContext)
@@ -756,6 +815,7 @@ class EditorState(
         }
         recorder = r
         recFile = f
+        voiceTarget = target
         recording = true
         recStart = SystemClock.elapsedRealtime()
         recMillis = 0L
@@ -770,6 +830,7 @@ class EditorState(
     fun stopRecording() {
         val r = recorder ?: return
         val f = recFile
+        val target = voiceTarget
         recTicker?.cancel()
         recTicker = null
         val ms = SystemClock.elapsedRealtime() - recStart
@@ -777,21 +838,130 @@ class EditorState(
         recorder = null
         recFile = null
         recording = false
+        voiceTarget = null
         if (f != null && f.exists() && ms > 800) {
-            val n = note.recordings.size + 1
-            note.recordings.add(Recording(f.name, "Kayıt $n", System.currentTimeMillis(), ms))
+            if (target != null) {
+                val n = note.recordings.count { it.pageId != null } + 1
+                note.recordings.add(
+                    Recording(f.name, "Sesli not $n", System.currentTimeMillis(), ms, target.page.id, target.x, target.y)
+                )
+                ui.message("Sesli not eklendi. Dinlemek için simgeye dokun.")
+            } else {
+                val n = note.recordings.count { it.pageId == null } + 1
+                note.recordings.add(Recording(f.name, "Kayıt $n", System.currentTimeMillis(), ms))
+                ui.message("Ses kaydı eklendi")
+            }
             recVersion++
+            redraw++
             touchMeta()
-            ui.message("Ses kaydı eklendi")
         } else {
             f?.delete()
+            if (target != null) ui.message("Kayıt çok kısa, eklenmedi")
         }
     }
 
     fun deleteRecording(r: Recording) {
+        if (pinPlayer.playing == r.file) pinPlayer.stop()
         recordingFile(r).delete()
         note.recordings.remove(r)
         recVersion++
+        redraw++
         touchMeta()
+    }
+
+    fun togglePin(r: Recording) {
+        pinPlayer.toggle(recordingFile(r))
+    }
+
+    // =====================================================================
+    // Alan seçip ekran görüntüsü alma
+    // =====================================================================
+
+    fun startSnipMode() {
+        if (tool != ToolType.SNIP) toolBeforeSnip = tool
+        tool = ToolType.SNIP
+        ui.message("Almak istediğin yerin etrafını çiz")
+    }
+
+    fun selectTool(t: ToolType) {
+        if (t == ToolType.SNIP && tool != ToolType.SNIP) toolBeforeSnip = tool
+        tool = t
+    }
+
+    fun lassoStart(p: Offset) {
+        lasso = listOf(p)
+    }
+
+    fun lassoAdd(p: Offset) {
+        val l = lasso ?: return
+        val last = l.last()
+        if ((p - last).getDistance() < 3f) return
+        lasso = l + p
+    }
+
+    fun lassoCancel() {
+        lasso = null
+    }
+
+    /** Seçilen alanın çevresindeki dikdörtgeni görüntü olarak keser. */
+    fun lassoEnd(ctx: Context) {
+        val l = lasso ?: return
+        lasso = null
+        if (l.size < 3) return
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (p in l) {
+            val d = toDoc(p)
+            if (d.x < minX) minX = d.x
+            if (d.y < minY) minY = d.y
+            if (d.x > maxX) maxX = d.x
+            if (d.y > maxY) maxY = d.y
+        }
+        val pad = 6f
+        minX = (minX - pad).coerceAtLeast(0f)
+        maxX = (maxX + pad).coerceAtMost(PAGE_W)
+        minY = (minY - pad).coerceAtLeast(0f)
+        maxY = (maxY + pad).coerceAtMost(totalH)
+        val w = maxX - minX
+        val h = maxY - minY
+        if (w < 12f || h < 12f) {
+            ui.message("Alan çok küçük; sorunun etrafını biraz daha geniş çiz")
+            return
+        }
+        val k = minOf(2.5f, 3000f / maxOf(w, h)).coerceAtLeast(0.5f)
+        val bmp = try {
+            android.graphics.Bitmap.createBitmap((w * k).toInt().coerceAtLeast(1), (h * k).toInt().coerceAtLeast(1), android.graphics.Bitmap.Config.ARGB_8888)
+        } catch (e: Throwable) {
+            ui.message("Görüntü oluşturulamadı")
+            return
+        }
+        val c = android.graphics.Canvas(bmp)
+        c.drawColor(paperColor)
+        c.scale(k, k)
+        c.translate(-minX, -minY)
+        for (i in note.pages.indices) {
+            val t = tops[i]
+            val p = note.pages[i]
+            if (t + p.height < minY || t > maxY) continue
+            c.save()
+            c.translate(0f, t)
+            renderer.drawPage(c, p, bitmaps.get(p), shadow = false)
+            c.restore()
+        }
+        val dir = File(ctx.cacheDir, "snips")
+        dir.mkdirs()
+        dir.listFiles()?.forEach { it.delete() }
+        val f = File(dir, "KalemNot_" + System.currentTimeMillis() + ".png")
+        try {
+            f.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        } catch (e: Exception) {
+            ui.message("Görüntü kaydedilemedi")
+            return
+        }
+        snip = Snip(f, bmp)
+        toolBeforeSnip?.let { tool = it }
+        toolBeforeSnip = null
     }
 }

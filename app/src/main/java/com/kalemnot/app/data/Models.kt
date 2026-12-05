@@ -3,7 +3,7 @@ package com.kalemnot.app.data
 import android.graphics.Path
 import java.io.File
 
-enum class ToolType { PEN, HIGHLIGHTER, ERASER, TEXT }
+enum class ToolType { PEN, HIGHLIGHTER, ERASER, TEXT, VOICE, SNIP }
 
 enum class Template { BLANK, LINED, GRID, DOT }
 
@@ -73,7 +73,19 @@ class Page(
     }
 }
 
-class Recording(val file: String, var title: String, val createdAt: Long, val durationMs: Long)
+/**
+ * Ses kaydı. pageId doluysa sayfa üzerinde bir noktaya bağlı "sesli not"tur;
+ * x, y sayfa içi koordinattır.
+ */
+class Recording(
+    val file: String,
+    var title: String,
+    val createdAt: Long,
+    val durationMs: Long,
+    val pageId: String? = null,
+    val x: Float = 0f,
+    val y: Float = 0f,
+)
 
 class Note(
     val id: String,

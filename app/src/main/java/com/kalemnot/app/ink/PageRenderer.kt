@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.RectF
 import com.kalemnot.app.data.InkSeg
 import com.kalemnot.app.data.Page
@@ -27,6 +29,18 @@ class PageRenderer {
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val dst = RectF()
+
+    /**
+     * Kâğıt rengi. Beyaz dışında bir renk seçilince PDF/görsel arka planı "çarpma" (multiply) ile
+     * renklendirilir: beyaz alanlar seçilen renge döner, siyah yazılar siyah, renkli şekiller
+     * renkli kalır. Kalem, fosforlu kalem ve metinler bu filtreden etkilenmez.
+     */
+    var paperColor: Int = WHITE
+        set(v) {
+            field = v
+            paperPaint.color = v
+            bmpPaint.colorFilter = if (v == WHITE) null else PorterDuffColorFilter(v, PorterDuff.Mode.MULTIPLY)
+        }
 
     fun drawPage(c: Canvas, page: Page, bg: Bitmap?, shadow: Boolean = true, useCache: Boolean = true) {
         val w = page.width
@@ -142,6 +156,8 @@ class PageRenderer {
     }
 
     companion object {
+        const val WHITE = 0xFFFFFFFF.toInt()
+
         private fun widthFor(s: Stroke, p: Float): Float {
             if (s.highlighter) return s.width
             val w = s.width * (0.5f + 0.8f * p.coerceIn(0f, 1f))

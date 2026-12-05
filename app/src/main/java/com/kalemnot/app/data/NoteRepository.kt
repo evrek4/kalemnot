@@ -109,7 +109,17 @@ class NoteRepository(private val context: Context) {
             val ra = o.optJSONArray("recs") ?: JSONArray()
             for (i in 0 until ra.length()) {
                 val r = ra.getJSONObject(i)
-                note.recordings.add(Recording(r.getString("f"), r.optString("t", "Kayıt"), r.optLong("c"), r.optLong("d")))
+                note.recordings.add(
+                    Recording(
+                        r.getString("f"),
+                        r.optString("t", "Kayıt"),
+                        r.optLong("c"),
+                        r.optLong("d"),
+                        if (r.has("p")) r.getString("p") else null,
+                        r.optDouble("x", 0.0).toFloat(),
+                        r.optDouble("y", 0.0).toFloat(),
+                    )
+                )
             }
             if (note.pages.isEmpty()) {
                 note.pages.add(Page(newId(), Template.BLANK, null, -1, PAGE_W, PAGE_H))
@@ -223,6 +233,11 @@ class NoteRepository(private val context: Context) {
             ro.put("t", r.title)
             ro.put("c", r.createdAt)
             ro.put("d", r.durationMs)
+            if (r.pageId != null) {
+                ro.put("p", r.pageId)
+                ro.put("x", r.x.toDouble())
+                ro.put("y", r.y.toDouble())
+            }
             ra.put(ro)
         }
         o.put("recs", ra)

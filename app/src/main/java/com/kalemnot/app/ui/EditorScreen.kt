@@ -5,6 +5,10 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,6 +41,8 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Backspace
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.Crop
+import androidx.compose.material.icons.filled.KeyboardVoice
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
@@ -73,6 +79,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke as DStroke
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -84,12 +96,25 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.kalemnot.app.AppViewModel
 import com.kalemnot.app.data.AudioPlayer
+import com.kalemnot.app.data.SnipShare
+import com.kalemnot.app.ink.PagePoint
 import com.kalemnot.app.data.Template
 import com.kalemnot.app.data.ToolType
 import com.kalemnot.app.ink.EditorState
 import com.kalemnot.app.ink.inkGestures
 
-private enum class EDlg { NONE, RENAME, ADD_PAGE, GOTO, DELETE_PAGE, RECORDINGS, TEMPLATE, FINGER }
+private enum class EDlg { NONE, RENAME, ADD_PAGE, GOTO, DELETE_PAGE, RECORDINGS, TEMPLATE, FINGER, PAPER }
+
+/** Göz yormayan sayfa renkleri: ad, renk. */
+private val paperColors = listOf(
+    "Beyaz" to 0xFFFFFFFFL,
+    "Krem" to 0xFFFAF3E0L,
+    "Sepya" to 0xFFF1E4C8L,
+    "Yeşil" to 0xFFDDEDD3L,
+    "Mavi" to 0xFFDCE6F0L,
+    "Gri" to 0xFFE6E6E6L,
+    "Koyu gri" to 0xFFC9CDD3L,
+).map { it.first to it.second.toInt() }
 
 private fun fmtDur(ms: Long): String {
     val s = ms / 1000
@@ -111,21 +136,26 @@ fun EditorScreen(vm: AppViewModel, st: EditorState, onPickImport: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     var dlg by remember { mutableStateOf(EDlg.NONE) }
 
+    var pendingVoice by remember { mutableStateOf<PagePoint?>(null) }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        if (ok) st.startRecording(ctx) else vm.message("Ses kaydı için mikrofon izni gerekli")
+        if (ok) st.startRecording(ctx, pendingVoice) else vm.message("Ses kaydı için mikrofon izni gerekli")
+        pendingVoice = null
     }
 
-    fun toggleRecord() {
+    fun record(target: PagePoint?) {
         if (st.recording) {
             st.stopRecording()
         } else if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         ) {
-            st.startRecording(ctx)
+            st.startRecording(ctx, target)
         } else {
+            pendingVoice = target
             permLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
+
+    fun toggleRecord() = record(null)
 
     Scaffold(
         topBar = {
@@ -172,6 +202,14 @@ fun EditorScreen(vm: AppViewModel, st: EditorState, onPickImport: () -> Unit) {
                                 text = { Text("Sayfaya git…") },
                                 onClick = { menu = false; dlg = EDlg.GOTO },
                             )
+                            DropdownMenuItem(
+                                text = { Text("Sayfa rengi (göz yormasın)…") },
+                                onClick = { menu = false; dlg = EDlg.PAPER },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Alan seç → ekran görüntüsü") },
+                                onClick = { menu = false; st.startSnipMode() },
+                            )
                             if (!st.currentPageHasSource()) {
                                 DropdownMenuItem(
                                     text = { Text("Sayfa şablonunu değiştir…") },
@@ -209,7 +247,61 @@ fun EditorScreen(vm: AppViewModel, st: EditorState, onPickImport: () -> Unit) {
         },
     ) { pad ->
         Box(Modifier.padding(pad).fillMaxSize()) {
-            InkCanvas(st, Modifier.fillMaxSize())
+            InkCanvas(st, Modifier.fillMaxSize()) { st.lassoEnd(ctx) }
+
+            VoicePins(st)
+
+            st.pointMenu?.let { pt ->
+                PointMenu(
+                    pt,
+                    onDismiss = { st.pointMenu = null },
+                    onVoice = { st.pointMenu = null; record(pt) },
+                    onSnip = { st.pointMenu = null; st.startSnipMode() },
+                )
+            }
+
+            if (st.recording && st.voiceTarget != null) {
+                Surface(
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 86.dp),
+                    shape = RoundedCornerShape(28.dp),
+                    color = Color(0xFFD32F2F),
+                    shadowElevation = 8.dp,
+                ) {
+                    Row(
+                        Modifier.padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Filled.KeyboardVoice, null, tint = Color.White)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Sesli not kaydediliyor  " + fmtDur(st.recMillis), color = Color.White)
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(onClick = { st.stopRecording() }) {
+                            Icon(Icons.Filled.Stop, null, tint = Color.White)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Bitir", color = Color.White)
+                        }
+                    }
+                }
+            }
+
+            if (st.tool == ToolType.SNIP) {
+                Surface(
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 52.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.inverseSurface,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 14.dp)) {
+                        Text(
+                            "Almak istediğin yerin etrafını çiz",
+                            color = MaterialTheme.colorScheme.inverseOnSurface,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        TextButton(onClick = { st.selectTool(ToolType.PEN) }) {
+                            Text("Vazgeç", color = MaterialTheme.colorScheme.inversePrimary)
+                        }
+                    }
+                }
+            }
 
             if (st.recording) {
                 Surface(
@@ -353,6 +445,25 @@ fun EditorScreen(vm: AppViewModel, st: EditorState, onPickImport: () -> Unit) {
             dismissButton = { TextButton(onClick = { dlg = EDlg.NONE }) { Text("Vazgeç") } },
         )
         EDlg.RECORDINGS -> RecordingsDialog(st) { dlg = EDlg.NONE }
+        EDlg.PAPER -> PaperDialog(st) { dlg = EDlg.NONE }
+    }
+
+    st.snip?.let { sn ->
+        SnipDialog(sn.bitmap,
+            onShare = { SnipShare.share(ctx, sn.file) },
+            onCopy = {
+                vm.message(if (SnipShare.copy(ctx, sn.file)) "Panoya kopyalandı" else "Panoya kopyalanamadı")
+            },
+            onSave = if (SnipShare.canSaveToGallery()) {
+                {
+                    vm.message(
+                        if (SnipShare.saveToGallery(ctx, sn.file)) "Galeriye kaydedildi (Resimler/KalemNot)"
+                        else "Kaydedilemedi"
+                    )
+                }
+            } else null,
+            onDismiss = { st.snip = null },
+        )
     }
 
     st.textDialog?.let { d ->
@@ -416,7 +527,7 @@ private fun RecordingsDialog(st: EditorState, onDismiss: () -> Unit) {
         title = { Text("Ses kayıtları") },
         text = {
             if (st.note.recordings.isEmpty()) {
-                Text("Bu notta henüz ses kaydı yok. Üstteki mikrofon simgesiyle dersi kaydedebilirsin.")
+                Text("Bu notta henüz ses kaydı yok. Üstteki mikrofon simgesiyle dersi kaydedebilir, sayfada bir yere uzun basarak oraya sesli not ekleyebilirsin.")
             } else {
                 LazyColumn(Modifier.heightIn(max = 360.dp)) {
                     items(st.note.recordings.toList(), key = { it.file + version }) { r ->
@@ -430,10 +541,16 @@ private fun RecordingsDialog(st: EditorState, onDismiss: () -> Unit) {
                                     "Oynat",
                                 )
                             }
-                            Column(Modifier.weight(1f)) {
+                            val pg = st.pageNumberOf(r.pageId)
+                            Column(
+                                Modifier.weight(1f).clickable(enabled = pg > 0) {
+                                    r.pageId?.let { st.goToPageId(it) }
+                                    onDismiss()
+                                }
+                            ) {
                                 Text(r.title)
                                 Text(
-                                    fmtDur(r.durationMs),
+                                    fmtDur(r.durationMs) + if (pg > 0) "  ·  Sayfa $pg (gitmek için dokun)" else "",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -456,14 +573,14 @@ private fun RecordingsDialog(st: EditorState, onDismiss: () -> Unit) {
 // =========================================================================
 
 @Composable
-fun InkCanvas(st: EditorState, modifier: Modifier) {
+fun InkCanvas(st: EditorState, modifier: Modifier, onSnipDone: () -> Unit) {
     val dark = isSystemInDarkTheme()
     val bg = if (dark) Color(0xFF23262E) else Color(0xFFD9DDE6)
     st.animScope = rememberCoroutineScope()
     Canvas(
         modifier = modifier
             .onSizeChanged { st.onViewSize(it.width.toFloat(), it.height.toFloat()) }
-            .pointerInput(st) { inkGestures(st) },
+            .pointerInput(st) { inkGestures(st, onSnipDone) },
     ) {
         @Suppress("UNUSED_VARIABLE")
         val tick = st.redraw
@@ -489,6 +606,20 @@ fun InkCanvas(st: EditorState, modifier: Modifier) {
                 c.restore()
             }
             c.restore()
+        }
+        val lasso = st.lasso
+        if (lasso != null && lasso.size > 1) {
+            val path = androidx.compose.ui.graphics.Path().apply {
+                moveTo(lasso[0].x, lasso[0].y)
+                for (k in 1 until lasso.size) lineTo(lasso[k].x, lasso[k].y)
+                close()
+            }
+            drawPath(path, Color(0x221565C0))
+            drawPath(
+                path,
+                Color(0xFF1565C0),
+                style = DStroke(width = 2.5f * density, pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f))),
+            )
         }
         val tip = st.penCursor
         if (tip != null) drawPenCursor(tip, st.offsetDir == 2, st.tool == com.kalemnot.app.data.ToolType.ERASER, if (st.tool == com.kalemnot.app.data.ToolType.HIGHLIGHTER) st.hlColor else st.penColor)
@@ -551,12 +682,14 @@ private fun InkToolbar(st: EditorState, modifier: Modifier) {
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ToolBtn(st.tool == ToolType.PEN, Icons.Filled.Create, "Kalem") { st.tool = ToolType.PEN }
-            ToolBtn(st.tool == ToolType.HIGHLIGHTER, Icons.Filled.Brush, "Fosforlu kalem") { st.tool = ToolType.HIGHLIGHTER }
-            ToolBtn(st.tool == ToolType.ERASER, Icons.Filled.Backspace, "Silgi") { st.tool = ToolType.ERASER }
-            ToolBtn(st.tool == ToolType.TEXT, Icons.Filled.TextFields, "Metin") { st.tool = ToolType.TEXT }
+            ToolBtn(st.tool == ToolType.PEN, Icons.Filled.Create, "Kalem") { st.selectTool(ToolType.PEN) }
+            ToolBtn(st.tool == ToolType.HIGHLIGHTER, Icons.Filled.Brush, "Fosforlu kalem") { st.selectTool(ToolType.HIGHLIGHTER) }
+            ToolBtn(st.tool == ToolType.ERASER, Icons.Filled.Backspace, "Silgi") { st.selectTool(ToolType.ERASER) }
+            ToolBtn(st.tool == ToolType.TEXT, Icons.Filled.TextFields, "Metin") { st.selectTool(ToolType.TEXT) }
+            ToolBtn(st.tool == ToolType.VOICE, Icons.Filled.KeyboardVoice, "Sesli not ekle") { st.selectTool(ToolType.VOICE) }
+            ToolBtn(st.tool == ToolType.SNIP, Icons.Filled.Crop, "Alan seç, ekran görüntüsü al") { st.selectTool(ToolType.SNIP) }
 
-            if (st.tool != ToolType.ERASER) {
+            if (st.tool == ToolType.PEN || st.tool == ToolType.HIGHLIGHTER || st.tool == ToolType.TEXT) {
                 Divider()
                 val colors = if (st.tool == ToolType.HIGHLIGHTER) hlColors else penColors
                 for (c in colors) {
@@ -640,4 +773,160 @@ private fun SizeDot(diameter: androidx.compose.ui.unit.Dp, selected: Boolean, on
                 .background(MaterialTheme.colorScheme.onSurface)
         )
     }
+}
+
+// =========================================================================
+// Sesli not simgeleri, nokta menüsü, sayfa rengi, ekran görüntüsü
+// =========================================================================
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun VoicePins(st: EditorState) {
+    @Suppress("UNUSED_VARIABLE")
+    val v = st.recVersion
+    val pins = st.voicePins()
+    if (pins.isEmpty()) return
+    var toDelete by remember { mutableStateOf<com.kalemnot.app.data.Recording?>(null) }
+    val half = with(LocalDensity.current) { 18.dp.toPx() }
+    for (r in pins) {
+        val pageId = r.pageId ?: continue
+        val playing = st.pinPlayer.playing == r.file
+        Box(
+            Modifier
+                .offset {
+                    // konum her kaydırmada yeniden hesaplanır (yalnızca yerleşim aşamasında okunur)
+                    @Suppress("UNUSED_VARIABLE")
+                    val t = st.redraw
+                    val p = st.screenOf(pageId, r.x, r.y) ?: androidx.compose.ui.geometry.Offset(-9999f, -9999f)
+                    IntOffset((p.x - half).toInt(), (p.y - half).toInt())
+                }
+                .size(36.dp)
+                .clip(CircleShape)
+                .background(if (playing) Color(0xFFD32F2F) else Color(0xFF6A1B9A))
+                .border(2.dp, Color.White, CircleShape)
+                .combinedClickable(
+                    onClick = { st.togglePin(r) },
+                    onLongClick = { toDelete = r },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                if (playing) Icons.Filled.Pause else Icons.Filled.KeyboardVoice,
+                if (playing) "Durdur" else "Sesli notu dinle",
+                tint = Color.White,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+    toDelete?.let { r ->
+        AlertDialog(
+            onDismissRequest = { toDelete = null },
+            title = { Text(r.title) },
+            text = { Text("Süre: " + fmtDur(r.durationMs) + "\nBu sesli not silinsin mi?") },
+            confirmButton = { TextButton(onClick = { st.deleteRecording(r); toDelete = null }) { Text("Sil") } },
+            dismissButton = { TextButton(onClick = { toDelete = null }) { Text("Vazgeç") } },
+        )
+    }
+}
+
+@Composable
+private fun PointMenu(pt: PagePoint, onDismiss: () -> Unit, onVoice: () -> Unit, onSnip: () -> Unit) {
+    Box(Modifier.offset { IntOffset(pt.screen.x.toInt(), pt.screen.y.toInt()) }.size(1.dp)) {
+        DropdownMenu(expanded = true, onDismissRequest = onDismiss) {
+            DropdownMenuItem(
+                text = { Text("Buraya sesli not ekle") },
+                leadingIcon = { Icon(Icons.Filled.KeyboardVoice, null) },
+                onClick = onVoice,
+            )
+            DropdownMenuItem(
+                text = { Text("Alan seç → ekran görüntüsü") },
+                leadingIcon = { Icon(Icons.Filled.Crop, null) },
+                onClick = onSnip,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PaperDialog(st: EditorState, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Sayfa rengi") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "PDF'in beyaz zemini seçtiğin renge döner. Yazılar, resimler ve çizimlerin bozulmaz.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(76.dp),
+                    modifier = Modifier.heightIn(max = 300.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(paperColors) { (name, c) ->
+                        val sel = st.paperColor == c
+                        Column(
+                            Modifier.clip(RoundedCornerShape(12.dp)).clickable { st.setPaper(c) }.padding(4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(c))
+                                    .border(
+                                        if (sel) 3.dp else 1.dp,
+                                        if (sel) MaterialTheme.colorScheme.primary else Color.Gray.copy(alpha = 0.5f),
+                                        RoundedCornerShape(10.dp),
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) { Text("Aa", color = Color(0xFF1B1B1F)) }
+                            Text(name, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+                Text(
+                    "Not: PDF olarak paylaşırken sayfalar beyaz çıkar.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Tamam") } },
+    )
+}
+
+@Composable
+private fun SnipDialog(
+    bmp: android.graphics.Bitmap,
+    onShare: () -> Unit,
+    onCopy: () -> Unit,
+    onSave: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    val img = remember(bmp) { bmp.asImageBitmap() }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Ekran görüntüsü") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Image(
+                    img,
+                    "Seçilen alan",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    TextButton(onClick = onShare) { Text("Paylaş") }
+                    TextButton(onClick = onCopy) { Text("Panoya kopyala") }
+                    if (onSave != null) TextButton(onClick = onSave) { Text("Kaydet") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Kapat") } },
+    )
 }
